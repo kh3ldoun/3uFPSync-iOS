@@ -4,6 +4,7 @@ import Foundation
 import IDevice
 import SwiftUI
 import UIKit
+import UserNotifications
 
 /// On-device wireless self-pairing (iOS 27 RemotePairing).
 ///
@@ -26,7 +27,7 @@ import UIKit
 /// because the user confirms the pair in Settings while this app is in
 /// the background.
 @MainActor
-final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
+final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate, UNUserNotificationCenterDelegate {
     enum Phase: Equatable {
         case idle
         case advertising
@@ -73,8 +74,14 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
     private var hostBusy = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var activity: Activity<PairingActivityAttributes>?
+    private static let pinNotificationID = "fpsync.wireless.pin"
     /// Set from the main actor, polled by the accept loop.
     private let cancelFlag = CancelFlag()
+
+    override init() {
+        super.init()
+        UNUserNotificationCenter.current().delegate = self
+    }
 
     private final class CancelFlag {
         private let lock = NSLock()
@@ -109,6 +116,7 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
         cancelFlag.set(false)
         beginBackgroundTask()
         startActivity()
+        requestNotificationAuthorization()
         log?("wireless pair: advertising as \(Self.displayName), waiting for the device")
 
         // Blocking socket + FFI work stays off the cooperative pool.
@@ -128,7 +136,8 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
                         self.pin = pin
                         self.updateActivity(pin: pin,
                                             status: L("在设置 → 隐私与安全性 → 开发者模式里确认配对"))
-                        self.log?("wireless pair: PIN shown in app and Live Activity")
+                        self.postPinNotification(pin: pin)
+                        self.log?("wireless pair: PIN shown in app, Live Activity, and notification")
                     }
                 }
             )
@@ -145,6 +154,7 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
         stopAdvertising()
         endBackgroundTask()
         endActivity(status: L("已取消"))
+        clearPinNotification()
         phase = .idle
         pin = nil
         serviceName = nil
@@ -160,6 +170,7 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
         stopAdvertising()
         endBackgroundTask()
         endActivity(status: L("已结束"))
+        clearPinNotification()
         phase = .idle
         pin = nil
         serviceName = nil
@@ -169,6 +180,7 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
         guard runGeneration == generation else { return }
         stopAdvertising()
         endBackgroundTask()
+        clearPinNotification()
         switch result {
         case .success(let record):
             phase = .paired
@@ -272,6 +284,91 @@ final class WirelessPairing: NSObject, ObservableObject, NetServiceDelegate {
             await activity.end(ActivityContent(state: state, staleDate: nil),
                                dismissalPolicy: .after(Date().addingTimeInterval(10)))
         }
+    }
+
+    // MARK: - Local Notification (PIN banner fallback when Live Activities / Widgets are unavailable)
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    private func requestNotificationAuthorization() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.getNotificationSettings { [weak self] settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                Task { @MainActor in
+                    if let error {
+                        self?.log?("wireless pair: notification auth failed: \(error.localizedDescription)")
+                    } else {
+                        self?.log?("wireless pair: notification auth \(granted ? "granted" : "denied")")
+                    }
+                }
+            }
+        }
+    }
+
+    private func postPinNotification(pin: String) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let title = L("无线配对")
+        let body = String(format: L("配对码：%@"), pin)
+        let schedule: () -> Void = { [weak self] in
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: Self.pinNotificationID,
+                content: content,
+                trigger: nil
+            )
+            center.removeDeliveredNotifications(withIdentifiers: [Self.pinNotificationID])
+            center.add(request) { error in
+                Task { @MainActor in
+                    if let error {
+                        self?.log?("wireless pair: PIN notification failed: \(error.localizedDescription)")
+                    } else {
+                        self?.log?("wireless pair: PIN notification posted")
+                    }
+                }
+            }
+        }
+        center.getNotificationSettings { [weak self] settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                schedule()
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                    if granted {
+                        schedule()
+                    } else {
+                        Task { @MainActor in
+                            if let error {
+                                self?.log?("wireless pair: notification auth failed: \(error.localizedDescription)")
+                            } else {
+                                self?.log?("wireless pair: notification auth denied, PIN banner skipped")
+                            }
+                        }
+                    }
+                }
+            default:
+                Task { @MainActor in
+                    self?.log?("wireless pair: notifications disabled, PIN banner skipped")
+                }
+            }
+        }
+    }
+
+    private func clearPinNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.pinNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.pinNotificationID])
     }
 
     // MARK: - Blocking host run (background queue)
