@@ -163,18 +163,18 @@ extension InstallEngine {
                     throw InstallFailure(message: L("IPA 中没有 SINF，拒绝安装"))
                 case .c1f2:
                     if configuration.authProvider == .aid {
-                        throw InstallFailure(message: L("检测到 c1f2 / 3uTools 包；当前授权服务是 aid，aid 无法正确授权 c1f2 包，请到 设置 → 授权服务 切换到 3uTools"))
+                        throw InstallFailure(message: L("检测到 c1f2 / 3uTools 包；当前授权服务是 aid，aid 无法正确授权 c1f2 包，请到 设置 → 授权服务 切换到 i4.cn 或 3uTools"))
                     }
                     log(String(format: L("通道校验通过：授权服务=%@，包类型=%@"), configuration.authProvider.rawValue, classification.kind.rawValue))
                 case .nonC1F2:
                     if configuration.authProvider == .aid {
                         log(String(format: L("通道校验通过：授权服务=%@，包类型=%@"), configuration.authProvider.rawValue, classification.kind.rawValue))
                     }
-                    if configuration.authProvider == .threeU {
+                    if configuration.authProvider.usesThreeUProtocol {
                         let hasSource = !(configuration.sourceCredentialHex ?? "")
                             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         if !hasSource {
-                            throw InstallFailure(message: L("检测到非 c1f2 / aid 原生包；当前授权服务是 3uTools，请切换到 aid 模式，或填写源凭证后重包"))
+                            throw InstallFailure(message: String(format: L("检测到非 c1f2 / aid 原生包；当前授权服务是 %@，请切换到 aid 模式，或填写源凭证后重包"), configuration.authProvider.displayName))
                         }
                         log(L("检测到非 c1f2 包，使用源凭证重包；如果这是 aid 原生包，请改选 aid 模式"))
                     }
@@ -393,14 +393,14 @@ extension InstallEngine {
         }
 
         log("授权服务=\(authProvider.rawValue)" + (authProvider == .aid ? " aidDSID=\(aidDSID)" : ""))
-        let threeU: ThreeUClient? = authProvider == .threeU ? ThreeUClient() : nil
+        let threeU: ThreeUClient? = authProvider.usesThreeUProtocol ? ThreeUClient(provider: authProvider) : nil
         let aid: AidClient? = authProvider == .aid ? AidClient() : nil
         var step2Value: UInt32 = 0
         var aidSessionID: Int64 = 0
         let hostGrappa: Data
 
         if let threeU {
-            if announceProgress { stageEvent(.authorize, L("正在向 3u 验证设备…")) }
+            if announceProgress { stageEvent(.authorize, String(format: L("正在向 %@ 验证设备…"), authProvider.displayName)) }
             let step2 = try threeU.step2(udid: udid, log: log)
             log(String(format: L("step2 通过：value=0x%08x Grappa %d 字节"), step2.value, step2.grappa.count))
             step2Value = step2.value

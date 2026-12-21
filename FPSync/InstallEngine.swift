@@ -66,8 +66,26 @@ enum InstallEvent {
 
 enum InstallEngine {
     enum AuthProvider: String {
-        case threeU = "threeu"
         case aid = "aid"
+        case i4cn = "i4cn"
+        case threeU = "threeu"
+
+        /// True for providers that use the 3u/i4.cn binary PackType AirFair
+        /// protocol and c1f2 IPA personalization.
+        var usesThreeUProtocol: Bool {
+            switch self {
+            case .i4cn, .threeU: return true
+            case .aid: return false
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .aid: return "aid"
+            case .i4cn: return "i4.cn"
+            case .threeU: return "3uTools"
+            }
+        }
     }
 
     struct Configuration {
@@ -80,9 +98,9 @@ enum InstallEngine {
         /// Optional FairPlay credential that originally wrapped the SINF `priv`
         /// record; used only when the target c1f2 credential cannot decrypt it.
         var sourceCredentialHex: String? = nil
-        /// Authorization service. `threeU` is the default; `aid` is an
-        /// experimental fallback when the 3u sync service is unavailable.
-        var authProvider: AuthProvider = .threeU
+        /// Authorization service: `aid` (aidserv/aid native), `i4cn` (i4.cn c1f2),
+        /// or `threeU` (3uTools c1f2).
+        var authProvider: AuthProvider = .aid
         /// DSID passed to the aid server; 0 lets the server choose its default.
         var aidDSID: Int64 = 0
     }

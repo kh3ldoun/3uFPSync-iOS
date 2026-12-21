@@ -1,9 +1,10 @@
 import Foundation
 
-// 3uTools AirFair registration endpoint, step 2 + step 3.
+// 3uTools / i4.cn AirFair registration endpoint, step 2 + step 3.
 //
 // Step 2 POSTs a `PackType` (encoding/CRC in Shared/ThreeUPack.swift) carrying
-// the ASCII UDID (no dashes) to a2-s.3u.com and receives type 0x64cb:
+// the ASCII UDID (no dashes) to the active endpoint (i4.cn or 3u.com, with
+// automatic fallback to the secondary mirror) and receives type 0x64cb:
 // `u32 value + u32 len + Grappa`. That Grappa goes into ATC's `RequestingSync`.
 //
 // Step 3 POSTs type 0x64cc with FairPlay info, the step-2 value, the
@@ -18,22 +19,48 @@ final class ThreeUClient {
     typealias Step3Result = ThreeUPack.Step3Result
     typealias Failure = ThreeUPack.Failure
 
-    private static let endpoint = URL(string: "https://a2-s.3u.com?pc_vs=9.01.010")!
+    static let i4cnEndpoints: [URL] = [
+        URL(string: "https://a1-s.i4.cn?pc_vs=9.01.010")!,
+        URL(string: "https://a2-s.i4.cn?pc_vs=9.01.010")!,
+    ]
+
+    static let threeUEndpoints: [URL] = [
+        URL(string: "https://a2-s.3u.com?pc_vs=9.01.010")!,
+        URL(string: "https://a1-s.3u.com?pc_vs=9.01.010")!,
+    ]
+
     private static let userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         + "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+    private let endpoints: [URL]
+    private let providerLabel: String
+    private var activeEndpointIndex = 0
     private let session: URLSession
     private var cookieOrder: [String] = []
     private var cookieValues: [String: String] = [:]
 
-    init() {
+    private var activeEndpoint: URL { endpoints[activeEndpointIndex] }
+
+    init(endpoints: [URL] = ThreeUClient.threeUEndpoints, providerLabel: String = "3u") {
+        precondition(!endpoints.isEmpty, "ThreeUClient requires at least one endpoint")
+        self.endpoints = endpoints
+        self.providerLabel = providerLabel
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 25
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
         session = URLSession(configuration: config)
+    }
+
+    convenience init(provider: InstallEngine.AuthProvider) {
+        switch provider {
+        case .i4cn:
+            self.init(endpoints: Self.i4cnEndpoints, providerLabel: "i4.cn")
+        case .threeU, .aid:
+            self.init(endpoints: Self.threeUEndpoints, providerLabel: "3u")
+        }
     }
 
     deinit {
@@ -48,7 +75,7 @@ final class ThreeUClient {
         }
         let region = ThreeUPack.step2Region(udidHex: hex)
         let body = ThreeUPack.makePack(region: region, kind: ThreeUPack.step2RequestKind)
-        log(String(format: L("3u step2 POST %@ udid=%@ body=%d 字节"), String(Self.endpoint.absoluteString), String(ThreeUPack.maskedUDID(hex)), Int(body.count)))
+        log(String(format: L("3u step2 POST %@ udid=%@ body=%d 字节"), String(activeEndpoint.absoluteString), String(ThreeUPack.maskedUDID(hex)), Int(body.count)))
 
         let response = try post(body: body, label: "step2", log: log)
         let result = try ThreeUPack.parseStep2Response(response)
@@ -90,7 +117,7 @@ final class ThreeUClient {
             rqSig: rqSig)
         let body = ThreeUPack.makePack(region: region, kind: ThreeUPack.step3RequestKind)
         log(String(format: L("3u step3 POST %@ type=%u key=%u step2=0x%08x cert=%d readyGrappa=%d rq=%d rqSig=%d body=%d 字节"),
-                   Self.endpoint.absoluteString, deviceType, keyTypeSupport, step2Value,
+                   activeEndpoint.absoluteString, deviceType, keyTypeSupport, step2Value,
                    certificate.count, readyGrappa.count, rq.count, rqSig.count, body.count))
 
         let response = try post(body: body, label: "step3", log: log)
@@ -141,7 +168,31 @@ final class ThreeUClient {
 
     private func post(body: Data, label: String,
                       log: @escaping (String) -> Void) throws -> Data {
-        var request = URLRequest(url: Self.endpoint, timeoutInterval: 15)
+        var order = [activeEndpointIndex]
+        for idx in endpoints.indices where idx != activeEndpointIndex {
+            order.append(idx)
+        }
+        var lastError: Error?
+        for (attempt, idx) in order.enumerated() {
+            let url = endpoints[idx]
+            if attempt > 0 {
+                log("\(providerLabel) \(label) fallback -> \(url.absoluteString)")
+            }
+            do {
+                let data = try postSingle(to: url, body: body, label: label, log: log)
+                activeEndpointIndex = idx
+                return data
+            } catch {
+                lastError = error
+                log("\(providerLabel) \(label) failed (\(url.host ?? url.absoluteString)): \(error.localizedDescription)")
+            }
+        }
+        throw lastError ?? Failure(message: String(format: L("%@ 没有响应数据"), String(label)))
+    }
+
+    private func postSingle(to url: URL, body: Data, label: String,
+                            log: @escaping (String) -> Void) throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.httpBody = body
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
@@ -181,15 +232,19 @@ final class ThreeUClient {
         guard let data = box.data else {
             throw Failure(message: String(format: L("%@ 没有响应数据"), String(label)))
         }
+        guard (200..<300).contains(box.status) else {
+            log("\(label) HTTP \(box.status) len=\(data.count)")
+            throw Failure(message: "\(label) HTTP \(box.status)")
+        }
+        guard !data.isEmpty else {
+            throw Failure(message: String(format: L("%@ 没有响应数据"), String(label)))
+        }
         for header in box.setCookieHeaders {
             storeCookies(from: header)
         }
         log("\(label) HTTP \(box.status) len=\(data.count)"
             + (box.setCookieHeaders.isEmpty ? "" : String(format: L(" set-cookie=%d 条"), Int(box.setCookieHeaders.count)))
             + (cookieOrder.isEmpty ? "" : " cookies=[\(cookieOrder.joined(separator: ","))]"))
-        guard (200..<300).contains(box.status) else {
-            throw Failure(message: "\(label) HTTP \(box.status)")
-        }
         return data
     }
 
