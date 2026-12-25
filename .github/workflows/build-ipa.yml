@@ -82,6 +82,7 @@ jobs:
           zip -qry "$IPA" Payload
           ls -lh "$IPA"
           shasum -a 256 "$IPA"
+          python3 Scripts/check-public-ipa.py "$IPA"
       - name: Entitlement reminder
         run: |
           echo "NOTE: unsigned IPA carries no code signature or entitlements."
@@ -90,6 +91,6 @@ jobs:
           echo "  FPSyncTunnel.appex: Support/FPSyncTunnel.entitlements"
       - uses: actions/upload-artifact@v4
         with:
-          name: 3uFPSync-iOS-1.0.7-unsigned-ipa
-          path: 3uFPSync-iOS-1.0.7-unsigned.ipa
+          name: 3uFPSync-iOS-1.0.8-unsigned-ipa
+          path: 3uFPSync-iOS-1.0.8-unsigned.ipa
           retention-days: 14
